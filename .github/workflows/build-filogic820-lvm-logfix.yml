@@ -122,15 +122,12 @@ jobs:
         softmac_wifi_scripts 8a89ba9006bf6310a2062e0649e12c62cbc8a4eb
         EOF
 
-    - name: Patch verbose level to normal make output
+    - name: Patch verbose level to quiet (only make[1] stage lines)
       working-directory: /builder
       run: |
-        # 将 rules 中硬编码的 verbose=s 改为 verbose=w（普通编译）
-        sed -i 's/verbose=s/verbose=w/' mtk-openwrt-feeds/autobuild/unified/rules
-        # 失败重试也降低输出
-        sed -i 's/make -C \\"${openwrt_root}\\" V=s -j1/make -C \\"${openwrt_root}\\" V=w -j1/' mtk-openwrt-feeds/autobuild/unified/rules
-        grep -n 'verbose=' mtk-openwrt-feeds/autobuild/unified/rules || true
-        grep -n 'V=w -j1' mtk-openwrt-feeds/autobuild/unified/rules || true
+        sed -i 's/verbose=s/verbose=n/' mtk-openwrt-feeds/autobuild/unified/rules
+        sed -i 's/V=s -j1/V=n -j1/g' mtk-openwrt-feeds/autobuild/unified/rules
+        grep -n 'verbose=\|V=n -j1' mtk-openwrt-feeds/autobuild/unified/rules || true
 
     - name: Prepare OpenWrt
       working-directory: /builder/openwrt
