@@ -1,0 +1,1 @@
+# Filogic-820-WiFi6-4.3-Formal-Release-2026-12-14-
