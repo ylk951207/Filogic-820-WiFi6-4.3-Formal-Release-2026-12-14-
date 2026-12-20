@@ -1,0 +1,187 @@
+name: Build Filogic 820 WiFi6 4.3 - LVM (普通日志输出)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+    - name: Free disk space (remove preinstalled large components)
+      run: |
+        echo "Disk usage before cleanup:"
+        df -h / /mnt || true
+        sudo rm -rf /usr/share/dotnet
+        sudo rm -rf /opt/ghc
+        sudo rm -rf /usr/local/share/boost
+        sudo rm -rf /usr/local/lib/android
+        sudo rm -rf /opt/hostedtoolcache/CodeQL
+        sudo rm -rf /opt/pipx
+        sudo apt-get clean
+        sudo apt-get autoremove -y
+        echo "Disk usage after cleanup:"
+        df -h / /mnt || true
+
+    - name: Install LVM tools
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y lvm2
+
+    - name: Create LVM volume and mount /builder
+      run: |
+        set -e
+        echo "=== Available space before LVM ==="
+        df -h / /mnt || true
+
+        MNT_SIZE=$(df -m /mnt | tail -1 | awk '{print $4}')
+        ROOT_SIZE=$(df -m / | tail -1 | awk '{print $4}')
+        echo "Free on /mnt: ${MNT_SIZE}M, free on /: ${ROOT_SIZE}M"
+
+        MNT_IMG=$((MNT_SIZE - 512))
+        ROOT_IMG=0
+
+        if [ "${MNT_IMG}" -lt 2048 ]; then
+          MNT_IMG=0
+          ROOT_IMG=$((ROOT_SIZE - 4096))
+        fi
+
+        if [ "${MNT_IMG}" -lt 0 ]; then MNT_IMG=0; fi
+        if [ "${ROOT_IMG}" -lt 0 ]; then ROOT_IMG=0; fi
+
+        if [ "${MNT_IMG}" -eq 0 ] && [ "${ROOT_IMG}" -eq 0 ]; then
+          echo "No enough free space to create LVM images"
+          exit 1
+        fi
+
+        LOOPS=""
+
+        if [ "${MNT_IMG}" -gt 0 ]; then
+          echo "Creating /mnt/lvm.img of ${MNT_IMG}M"
+          sudo truncate -s ${MNT_IMG}M /mnt/lvm.img
+          LOOP_MNT=$(sudo losetup -fP --show /mnt/lvm.img)
+          echo "LOOP_MNT=${LOOP_MNT}"
+          LOOPS="${LOOPS} ${LOOP_MNT}"
+        fi
+
+        if [ "${ROOT_IMG}" -gt 0 ]; then
+          echo "Creating /root-lvm.img of ${ROOT_IMG}M"
+          sudo truncate -s ${ROOT_IMG}M /root-lvm.img
+          LOOP_ROOT=$(sudo losetup -fP --show /root-lvm.img)
+          echo "LOOP_ROOT=${LOOP_ROOT}"
+          LOOPS="${LOOPS} ${LOOP_ROOT}"
+        fi
+
+        echo "LOOPS=${LOOPS}"
+
+        sudo pvcreate ${LOOPS}
+        sudo vgcreate buildvg ${LOOPS}
+        sudo lvcreate -l 100%FREE -n buildlv buildvg
+        sudo mkfs.ext4 -F /dev/buildvg/buildlv
+
+        sudo mkdir -p /builder
+        sudo mount /dev/buildvg/buildlv /builder
+        sudo chown -R runner:runner /builder
+
+        echo "=== Disk usage after LVM ==="
+        df -h / /builder
+
+    - name: Redirect temp and cache to /builder
+      run: |
+        sudo mkdir -p /builder/tmp /builder/cache /builder/home
+        sudo chown -R runner:runner /builder/tmp /builder/cache /builder/home
+        echo "TMPDIR=/builder/tmp" >> $GITHUB_ENV
+        echo "XDG_CACHE_HOME=/builder/cache" >> $GITHUB_ENV
+        echo "HOME=/builder/home" >> $GITHUB_ENV
+
+    - name: Checkout OpenWrt
+      working-directory: /builder
+      run: |
+        git clone --branch openwrt-25.12 https://git.openwrt.org/openwrt/openwrt.git openwrt
+        cd openwrt
+        git checkout 6f0f5cfefbf8ce25423d3b2138c4950a30c2f874
+
+    - name: Checkout mtk-openwrt-feeds
+      working-directory: /builder
+      run: |
+        git clone --branch main https://github.com/mediatek/mtk-openwrt-feeds.git mtk-openwrt-feeds
+        cd mtk-openwrt-feeds
+        git checkout 932c2249b1a4f2a344e2c674c60e2ed41a15c1e2
+
+    - name: Configure feed_revision
+      working-directory: /builder
+      run: |
+        cat > mtk-openwrt-feeds/autobuild/unified/feed_revision << 'EOF'
+        packages 9e2f5d8e57f12a79ca90cd40d38452047fcb4e40
+        luci d84362e69a11d369ec13ab94b799489d069bdb6a
+        routing bfe1c696846e6c5bf69df97d155f639879cf9729
+        softmac_mt76 092420a2ebecb7ba4302544c36c119c586a61854
+        softmac_mac80211 e788115c6f92c7cac59aa54c89609b823792ab60
+        softmac_hostapd 2a15479010b4480d714beeb1be7e0c17d9a98b6a
+        softmac_iw 96d9639ad71d91d5e6ddb96fe582482a8ec55a05
+        softmac_wifi_scripts 8a89ba9006bf6310a2062e0649e12c62cbc8a4eb
+        EOF
+
+    - name: Patch verbose level to normal make output
+      working-directory: /builder
+      run: |
+        # 将 rules 中硬编码的 verbose=s 改为 verbose=w（普通编译）
+        sed -i 's/verbose=s/verbose=w/' mtk-openwrt-feeds/autobuild/unified/rules
+        # 失败重试也降低输出
+        sed -i 's/make -C \\"${openwrt_root}\\" V=s -j1/make -C \\"${openwrt_root}\\" V=w -j1/' mtk-openwrt-feeds/autobuild/unified/rules
+        grep -n 'verbose=' mtk-openwrt-feeds/autobuild/unified/rules || true
+        grep -n 'V=w -j1' mtk-openwrt-feeds/autobuild/unified/rules || true
+
+    - name: Prepare OpenWrt
+      working-directory: /builder/openwrt
+      run: |
+        bash ../mtk-openwrt-feeds/autobuild/unified/autobuild.sh filogic-mac80211-mt798x_rfb-wifi6_nic prepare
+
+    - name: Enable AUTOREMOVE
+      working-directory: /builder/openwrt
+      run: |
+        echo "CONFIG_AUTOREMOVE=y" >> .config
+        grep 'CONFIG_AUTOREMOVE' .config || true
+
+    - name: Build OpenWrt
+      working-directory: /builder/openwrt
+      run: |
+        set +e
+        # 定时清理可能膨胀的 sha256sums
+        (while true; do rm -f /builder/openwrt/sha256sums; sleep 60; done) &
+        CLEANUP_PID=$!
+
+        bash ../mtk-openwrt-feeds/autobuild/unified/autobuild.sh build
+        rc=$?
+
+        kill $CLEANUP_PID 2>/dev/null || true
+        echo "=== Disk usage after build ==="
+        df -h /builder / || true
+        exit $rc
+
+    - name: Release OpenWrt artifacts
+      working-directory: /builder/openwrt
+      run: |
+        bash ../mtk-openwrt-feeds/autobuild/unified/autobuild.sh release
+        rm -f ./sha256sums || true
+
+    - name: Show disk usage after build
+      if: always()
+      run: |
+        echo "=== /builder ==="
+        df -h /builder || true
+        echo "=== / ==="
+        df -h / || true
+
+    - name: Find release artifacts
+      if: always()
+      run: |
+        find /builder -maxdepth 4 -type d -name "autobuild_release" 2>/dev/null || true
+        ls -la /builder/openwrt/autobuild_release/filogic-mac80211-mt798x_rfb-wifi6_nic/ 2>/dev/null || true
+
+    - name: Upload Artifacts
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: filogic820-wifi6-firmware
+        path: /builder/openwrt/autobuild_release/filogic-mac80211-mt798x_rfb-wifi6_nic/
